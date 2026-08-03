@@ -130,6 +130,118 @@ DataStore::~DataStore()
     }
 }
 
+ZAddResult DataStore::zadd(const string &key, const vector<pair<double, string>> &members)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        SortedSet values;
+        long long added = 0;
+        for (const auto &member : members) if (values.add(member.second, member.first)) added++;
+        store[key] = {values, nullopt};
+        return {false, added};
+    }
+    if (!holds_alternative<SortedSet>(it->second.value)) return {true, 0};
+
+    long long added = 0;
+    auto &values = get<SortedSet>(it->second.value);
+    for (const auto &member : members) if (values.add(member.second, member.first)) added++;
+    return {false, added};
+}
+
+ZScoreResult DataStore::zscore(const string &key, const string &member)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end()) return {};
+    if (!holds_alternative<SortedSet>(it->second.value)) return {true, nullopt};
+    return {false, get<SortedSet>(it->second.value).score(member)};
+}
+
+optional<size_t> DataStore::zcard(const string &key, bool &wrongType)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    wrongType = false;
+    if (it == store.end()) return 0;
+    if (!holds_alternative<SortedSet>(it->second.value)) { wrongType = true; return nullopt; }
+    return get<SortedSet>(it->second.value).size();
+}
+
+ZRankResult DataStore::zrank(const string &key, const string &member, bool reverse)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end()) return {};
+    if (!holds_alternative<SortedSet>(it->second.value)) return {true, nullopt};
+    return {false, get<SortedSet>(it->second.value).rank(member, reverse)};
+}
+
+ZRangeResult DataStore::zrange(const string &key, long long start, long long stop, bool reverse)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end()) return {};
+    if (!holds_alternative<SortedSet>(it->second.value)) return {true, {}};
+    return {false, get<SortedSet>(it->second.value).range(start, stop, reverse)};
+}
+
+optional<size_t> DataStore::zcount(const string &key, double minimum, double maximum, bool &wrongType)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    wrongType = false;
+    if (it == store.end()) return 0;
+    if (!holds_alternative<SortedSet>(it->second.value)) { wrongType = true; return nullopt; }
+    return get<SortedSet>(it->second.value).count(minimum, maximum);
+}
+
+optional<size_t> DataStore::zrem(const string &key, const vector<string> &members, bool &wrongType)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    wrongType = false;
+    if (it == store.end()) return 0;
+    if (!holds_alternative<SortedSet>(it->second.value)) { wrongType = true; return nullopt; }
+
+    size_t removed = 0;
+    auto &values = get<SortedSet>(it->second.value);
+    for (const auto &member : members) if (values.remove(member)) removed++;
+    if (values.size() == 0) store.erase(it);
+    return removed;
+}
+
+ZScoreResult DataStore::zincrby(const string &key, double amount, const string &member)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        SortedSet values;
+        double value = values.increment(member, amount);
+        store[key] = {values, nullopt};
+        return {false, value};
+    }
+    if (!holds_alternative<SortedSet>(it->second.value)) return {true, nullopt};
+    return {false, get<SortedSet>(it->second.value).increment(member, amount)};
+}
+vector<pair<string, Entry>> DataStore::snapshot() const
+{
+    shared_lock<shared_mutex> lock(mutex);
+    vector<pair<string, Entry>> entries;
+    auto now = chrono::steady_clock::now();
+
+    for (const auto &item : store)
+    {
+        if (!item.second.expireAt || now < *item.second.expireAt)
+        {
+            entries.push_back(item);
+        }
+    }
+
+    return entries;
+}
 void DataStore::cleanupExpiredKeys()
 {
     while (!stopCleanup)
@@ -189,7 +301,43 @@ StringCommandResult DataStore::get(const string &key)
     return {false, std::get<string>(it->second.value)};
 }
 
-bool DataStore::exists(const string &key)
+
+IntegerCommandResult DataStore::incr(const string &key)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+
+    if (it == store.end())
+    {
+        store[key] = {string("1"), nullopt};
+        return {false, false, 1};
+    }
+
+    if (!holds_alternative<string>(it->second.value))
+    {
+        return {true, false, 0};
+    }
+
+    auto &value = std::get<string>(it->second.value);
+    long long number;
+    try
+    {
+        size_t pos = 0;
+        number = stoll(value, &pos);
+        if (pos != value.size())
+        {
+            return {false, true, 0};
+        }
+    }
+    catch (...)
+    {
+        return {false, true, 0};
+    }
+
+    number++;
+    value = to_string(number);
+    return {false, false, number};
+}bool DataStore::exists(const string &key)
 {
     unique_lock<shared_mutex> lock(mutex);
     return findValidIterator(key) != store.end();
@@ -223,6 +371,14 @@ bool DataStore::expire(const string &key, chrono::seconds ttl)
     return true;
 }
 
+bool DataStore::pexpire(const string &key, chrono::milliseconds ttl)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end()) return false;
+    it->second.expireAt = chrono::steady_clock::now() + ttl;
+    return true;
+}
 long long DataStore::ttl(const string &key)
 {
     unique_lock<shared_mutex> lock(mutex);
@@ -884,7 +1040,7 @@ StreamRangeResult DataStore::xrange(const string &key, const string &start, cons
     return {false, false, result};
 }
 
-StreamReadResult DataStore::readStreams(const vector<pair<string, string>> &requests, bool resolveDollarIds)
+StreamReadResult DataStore::readStreams(const vector<pair<string, string>> &requests, bool resolveDollarIds, optional<size_t> count)
 {
     vector<pair<string, StreamID>> parsedRequests;
     parsedRequests.reserve(requests.size());
@@ -950,12 +1106,12 @@ StreamReadResult DataStore::readStreams(const vector<pair<string, string>> &requ
     return result;
 }
 
-StreamReadResult DataStore::xread(const vector<pair<string, string>> &requests, optional<chrono::milliseconds> blockTimeout)
+StreamReadResult DataStore::xread(const vector<pair<string, string>> &requests, optional<chrono::milliseconds> blockTimeout, optional<size_t> count)
 {
     unique_lock<shared_mutex> lock(mutex);
     vector<pair<string, string>> effectiveRequests = requests;
 
-    auto firstRead = readStreams(effectiveRequests, true);
+    auto firstRead = readStreams(effectiveRequests, true, count);
     if (firstRead.wrongType || firstRead.invalidId || !firstRead.streams.empty() || !blockTimeout)
     {
         return firstRead;
@@ -999,7 +1155,7 @@ StreamReadResult DataStore::xread(const vector<pair<string, string>> &requests, 
             return {false, false, true, {}};
         }
 
-        auto result = readStreams(effectiveRequests, false);
+        auto result = readStreams(effectiveRequests, false, count);
         if (result.wrongType || result.invalidId || !result.streams.empty())
         {
             return result;
@@ -1007,6 +1163,355 @@ StreamReadResult DataStore::xread(const vector<pair<string, string>> &requests, 
     }
 
     return {false, false, true, {}};
+}
+
+
+
+XGroupResult DataStore::xgroupCreate(const string &key, const string &groupName, const string &idSpec, bool mkstream)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+
+    if (it == store.end())
+    {
+        if (!mkstream)
+        {
+            return {false, false, true, false, false, 0};
+        }
+        store[key] = {Stream{}, nullopt};
+        it = store.find(key);
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, false, false, 0};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    if (stream.groups.find(groupName) != stream.groups.end())
+    {
+        return {false, false, false, true, false, 0};
+    }
+
+    StreamID startId;
+    if (idSpec == "$")
+    {
+        startId = stream.lastId.value_or(StreamID{0, 0});
+    }
+    else if (!parseStreamID(idSpec, startId))
+    {
+        return {false, true, false, false, false, 0};
+    }
+
+    stream.groups[groupName] = {groupName, startId, {}, {}};
+    return {false, false, false, false, false, 1};
+}
+
+StreamReadResult DataStore::xreadgroup(const string &groupName, const string &consumerName, const vector<pair<string, string>> &requests)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    StreamReadResult result;
+
+    for (const auto &request : requests)
+    {
+        auto it = findValidIterator(request.first);
+        if (it == store.end())
+        {
+            result.noGroup = true;
+            return result;
+        }
+
+        if (!holds_alternative<Stream>(it->second.value))
+        {
+            return {true, false, false, {}};
+        }
+
+        auto &stream = std::get<Stream>(it->second.value);
+        auto groupIt = stream.groups.find(groupName);
+        if (groupIt == stream.groups.end())
+        {
+            result.noGroup = true;
+            return result;
+        }
+
+        auto &group = groupIt->second;
+        auto &consumer = group.consumers[consumerName];
+        consumer.name = consumerName;
+        vector<StreamEntry> entries;
+
+        if (request.second == ">")
+        {
+            auto entryIt = stream.entries.upper_bound(group.lastDeliveredId);
+            for (; entryIt != stream.entries.end(); ++entryIt)
+            {
+                PendingEntry pending{entryIt->first, consumerName, chrono::steady_clock::now(), 1};
+                group.pending[entryIt->first] = pending;
+                consumer.pending[entryIt->first] = pending;
+                group.lastDeliveredId = entryIt->first;
+                entries.push_back({entryIt->first, entryIt->second});
+            }
+        }
+        else
+        {
+            StreamID startId;
+            if (!parseStreamID(request.second, startId))
+            {
+                return {false, true, false, {}};
+            }
+
+            for (auto pendingIt = consumer.pending.upper_bound(startId); pendingIt != consumer.pending.end(); ++pendingIt)
+            {
+                auto entryIt = stream.entries.find(pendingIt->first);
+                if (entryIt == stream.entries.end())
+                {
+                    continue;
+                }
+
+                pendingIt->second.deliveredAt = chrono::steady_clock::now();
+                pendingIt->second.deliveryCount++;
+                group.pending[pendingIt->first] = pendingIt->second;
+                entries.push_back({entryIt->first, entryIt->second});
+            }
+        }
+
+        if (!entries.empty())
+        {
+            result.streams.push_back({request.first, entries});
+        }
+    }
+
+    return result;
+}
+
+XGroupResult DataStore::xack(const string &key, const string &groupName, const vector<string> &ids)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, false, false, 0};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    auto groupIt = stream.groups.find(groupName);
+    if (groupIt == stream.groups.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    auto &group = groupIt->second;
+    long long acknowledged = 0;
+
+    for (const auto &rawId : ids)
+    {
+        StreamID id;
+        if (!parseStreamID(rawId, id))
+        {
+            continue;
+        }
+
+        auto pendingIt = group.pending.find(id);
+        if (pendingIt == group.pending.end())
+        {
+            continue;
+        }
+
+        string consumerName = pendingIt->second.consumerName;
+        group.pending.erase(pendingIt);
+        auto consumerIt = group.consumers.find(consumerName);
+        if (consumerIt != group.consumers.end())
+        {
+            consumerIt->second.pending.erase(id);
+        }
+        acknowledged++;
+    }
+
+    return {false, false, false, false, false, acknowledged};
+}
+
+PendingSummaryResult DataStore::xpendingSummary(const string &key, const string &groupName)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, true, 0, nullopt, nullopt, {}};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, 0, nullopt, nullopt, {}};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    auto groupIt = stream.groups.find(groupName);
+    if (groupIt == stream.groups.end())
+    {
+        return {false, true, 0, nullopt, nullopt, {}};
+    }
+
+    auto &group = groupIt->second;
+    PendingSummaryResult result;
+    result.total = static_cast<long long>(group.pending.size());
+
+    if (!group.pending.empty())
+    {
+        result.smallest = group.pending.begin()->first;
+        result.largest = group.pending.rbegin()->first;
+    }
+
+    for (const auto &consumer : group.consumers)
+    {
+        result.consumers.push_back({consumer.first, static_cast<long long>(consumer.second.pending.size())});
+    }
+
+    return result;
+}
+
+PendingDetailsResult DataStore::xpendingDetails(const string &key, const string &groupName, const string &start, const string &end, size_t count, optional<string> consumerName)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, false, true, {}};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, {}};
+    }
+
+    StreamID startId;
+    StreamID endId;
+    if (!parseRangeBound(start, true, startId) || !parseRangeBound(end, false, endId))
+    {
+        return {false, true, false, {}};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    auto groupIt = stream.groups.find(groupName);
+    if (groupIt == stream.groups.end())
+    {
+        return {false, false, true, {}};
+    }
+
+    auto now = chrono::steady_clock::now();
+    vector<PendingDetail> entries;
+    auto &pending = groupIt->second.pending;
+
+    for (auto pendingIt = pending.lower_bound(startId); pendingIt != pending.end() && lessOrEqual(pendingIt->first, endId); ++pendingIt)
+    {
+        if (consumerName && pendingIt->second.consumerName != *consumerName)
+        {
+            continue;
+        }
+
+        long long idleMs = chrono::duration_cast<chrono::milliseconds>(now - pendingIt->second.deliveredAt).count();
+        entries.push_back({pendingIt->first, pendingIt->second.consumerName, idleMs, pendingIt->second.deliveryCount});
+        if (entries.size() >= count)
+        {
+            break;
+        }
+    }
+
+    return {false, false, false, entries};
+}
+
+XGroupResult DataStore::xgroupDestroy(const string &key, const string &groupName)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, false, false, false, false, 0};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, false, false, 0};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    return {false, false, false, false, false, static_cast<long long>(stream.groups.erase(groupName))};
+}
+
+XGroupResult DataStore::xgroupDelConsumer(const string &key, const string &groupName, const string &consumerName)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, false, false, 0};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    auto groupIt = stream.groups.find(groupName);
+    if (groupIt == stream.groups.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    auto &group = groupIt->second;
+    auto consumerIt = group.consumers.find(consumerName);
+    if (consumerIt == group.consumers.end())
+    {
+        return {false, false, false, false, false, 0};
+    }
+
+    long long removed = static_cast<long long>(consumerIt->second.pending.size());
+    for (const auto &pending : consumerIt->second.pending)
+    {
+        group.pending.erase(pending.first);
+    }
+    group.consumers.erase(consumerIt);
+
+    return {false, false, false, false, false, removed};
+}
+
+XGroupResult DataStore::xgroupSetId(const string &key, const string &groupName, const string &idSpec)
+{
+    unique_lock<shared_mutex> lock(mutex);
+    auto it = findValidIterator(key);
+    if (it == store.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    if (!holds_alternative<Stream>(it->second.value))
+    {
+        return {true, false, false, false, false, 0};
+    }
+
+    auto &stream = std::get<Stream>(it->second.value);
+    auto groupIt = stream.groups.find(groupName);
+    if (groupIt == stream.groups.end())
+    {
+        return {false, false, false, false, true, 0};
+    }
+
+    StreamID id;
+    if (idSpec == "$")
+    {
+        id = stream.lastId.value_or(StreamID{0, 0});
+    }
+    else if (!parseStreamID(idSpec, id))
+    {
+        return {false, true, false, false, false, 0};
+    }
+
+    groupIt->second.lastDeliveredId = id;
+    return {false, false, false, false, false, 1};
 }
 
 

@@ -1,15 +1,31 @@
-# REDWAS - RedIs but Was
+# RedWas
 
-## CMake file
-cmake_minimum_required(VERSION 3.20)
+RedWas is a C++17 Redis-style server implementing RESP, strings, lists, streams, transactions, persistence, Pub/Sub, sorted sets, authentication, and the foundation for replication.
 
-project(RedWas)
+## Build (WSL)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+```bash
+cmake -S . -B build
+cmake --build build -j
+./build/RedWas --requirepass your-password
+```
 
-add_executable(RedWas
-    src/main.cpp
-)
+## Persistence
 
+```bash
+./build/RedWas --rdb-path dump.rdb --rdb-interval 300 --aof-path aof.log --aof-fsync everysec
+```
+
+AOF takes precedence over RDB at startup. `BGSAVE`, `LASTSAVE`, and `BGREWRITEAOF` are available.
+
+## Authentication
+
+Use `--requirepass password`. Unauthenticated clients may use `PING`, `AUTH`, and `QUIT`. Authenticate with `AUTH password`; `ACL WHOAMI` and `ACL GETUSER default` are supported.
+
+## Validation
+
+Run `scripts/demo.sh`, `scripts/benchmark.sh`, and `scripts/stress.py` from WSL after building. The CI workflow builds the project and runs the demo.
+
+## Architecture
+
+TCP server → RESP parser → command dispatcher → datastore. Persistence managers observe successful write commands. Pub/Sub pushes RESP messages through synchronized socket writes. Sorted sets use a hash lookup plus ordered score/member index.

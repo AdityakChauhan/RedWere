@@ -13,6 +13,12 @@ add_executable(RedWas
     src/serializer/RespSerializer.cpp
     src/dispatch/CommandDispatcher.cpp
     src/store/DataStore.cpp
+    src/store/SortedSet.cpp
+    src/persistence/RdbManager.cpp
+    src/persistence/AofManager.cpp
+    src/pubsub/PubSubBroker.cpp
+    src/auth/AuthManager.cpp
+    src/replication/ReplicationManager.cpp
 )
 
 target_include_directories(RedWas PRIVATE
